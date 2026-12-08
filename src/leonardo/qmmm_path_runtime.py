@@ -1,5 +1,6 @@
 """
-Reaction paths inside the enzyme: QST2-type path -> transition-state optimization -> IRC, all with the QM region
+Reaction paths inside the enzyme: nudged-elastic-band path -> transition-state optimization -> IRC, all with
+the QM region
 embedded in the fixed MM environment (``EmbeddedQMMMModel``: MOPAC electrostatic embedding + Lennard-Jones).
 
 The reaction is given by the bonds it forms and breaks (global atom indices, all in the QM region). The workflow:
@@ -7,8 +8,16 @@ The reaction is given by the bonds it forms and breaks (global atom indices, all
 1. reactant: the starting structure, optimized;
 2. product: built from the reactant by pulling the forming bonds to a covalent length and the breaking bonds
    apart, then optimized without restraints and checked (the bonds must really be formed/broken);
-3. path between the two minima (the two-endpoint "QST2" idea): image-dependent pair potential (IDPP)
-   interpolation and a climbing-image nudged elastic band (CI-NEB) in the enzyme;
+3. path between the two minima, by whichever method ``path_method`` asks for:
+   * ``"neb"`` (the default): image-dependent pair potential interpolation (IDPP, Smidstrup et al.,
+     J. Chem. Phys. 2014, 140, 214106) and a climbing-image nudged elastic band (CI-NEB, Henkelman, Uberuaga
+     and Jonsson, J. Chem. Phys. 2000, 113, 9901) in the enzyme --- a band of images relaxed onto the path;
+   * ``"qst2"`` / ``"qst3"``: the synchronous transit of QST2/QST3 (``leonardo.stqn``) --- a path in redundant
+     internal coordinates between the two minima, the maximum of the energy along it, and a tangent-guided
+     quasi-Newton walk to the saddle point.  QST3 adds a third structure, built here by holding the reacting
+     bonds part-made and part-broken while the rest of the QM region relaxes.
+   The two are different methods with different costs and are not interchangeable; whichever runs, its
+   geometry goes on to the same dimer refinement and the same frequency check below;
 4. transition state: the climbing image refined with the dimer method (``refine_ts_dimer``), then numerical
    frequencies: exactly one imaginary mode is required;
 5. IRC: steepest descent in mass-weighted coordinates from the transition state, both directions along the
@@ -135,6 +144,144 @@ def build_product(model, reactant_xyz, form_bonds, break_bonds, k_kj_mol_ang2=20
     return dict(free, check=bond_states(model, free["qm_xyz"], form_bonds, break_bonds))
 
 
+HARTREE_PER_KJ_MOL = 1.0 / 2625.499639479
+BOHR_PER_ANGSTROM = 1.0 / 0.529177210903
+
+
+def _write_frames(model, path, frames, comments):
+    """An XYZ of QM-region geometries, the way the rest of this module writes them."""
+    from .qmmm_mopac_runtime import _symbol_from_atomic_number
+
+    with open(path, "w", encoding="utf-8") as fh:
+        for xyz, comment in zip(frames, comments):
+            fh.write(f"{len(model.qm)}\n{comment}\n")
+            for i, point in zip(model.qm, np.asarray(xyz, dtype=float).reshape((-1, 3))):
+                fh.write(f"{_symbol_from_atomic_number(model.z[i]):2s} "
+                         f"{point[0]:12.6f} {point[1]:12.6f} {point[2]:12.6f}\n")
+    return str(path)
+
+
+def _transfer_atoms(form_bonds, break_bonds):
+    """(a, b, c) when the reaction moves one atom from one partner to another: b leaves a and arrives at c."""
+    if len(form_bonds) != 1 or len(break_bonds) != 1:
+        return None
+    formed = tuple(int(v) for v in form_bonds[0])
+    broken = tuple(int(v) for v in break_bonds[0])
+    shared = set(formed) & set(broken)
+    if len(shared) != 1:
+        return None
+    b = int(shared.pop())
+    return (int(next(v for v in broken if v != b)), b, int(next(v for v in formed if v != b)))
+
+
+def _transfer_xi(model, qm_xyz, a, b, c):
+    full = model.full_coordinates(qm_xyz)
+    return _distance(full, a, b) - _distance(full, b, c)
+
+
+def transit_guess(model, reactant_xyz, product_xyz, form_bonds, break_bonds, scan_points=7,
+                  form_factor=1.35, break_factor=1.45, k_kj_mol_ang2=2000.0, fmax_kj_mol_ang=2.0, steps=400):
+    """The third structure QST3 needs, built by the engine instead of drawn by hand.
+
+    A reaction that moves one atom from one partner to another --- an SN2, a proton transfer --- has a transfer
+    coordinate xi = d(a, b) - d(b, c), and the highest point of a relaxed scan along it is the structure a
+    chemist would hand to QST3: high on the barrier and relaxed in everything else.
+
+    The fallback for any other shape holds the reacting bonds part-made and part-broken and relaxes the rest,
+    which finds the *lowest* structure with those two distances.  On DhlA that one came out 14 kJ/mol below the
+    reactant and sent the quadratic path diving under it, which is why the scan is preferred where it applies.
+    """
+    transfer = _transfer_atoms(form_bonds, break_bonds)
+    if transfer is not None:
+        a, b, c = transfer
+        xi_r = _transfer_xi(model, reactant_xyz, a, b, c)
+        xi_p = _transfer_xi(model, product_xyz, a, b, c)
+        values = [xi_r + (xi_p - xi_r) * (k + 1) / (int(scan_points) + 1) for k in range(int(scan_points))]
+        scan = model.relaxed_transfer_scan(a, b, c, values, fmax_kj_mol_ang=fmax_kj_mol_ang, steps=steps,
+                                           qm_xyz_start=np.asarray(reactant_xyz, dtype=float))
+        top = dict(scan["highest_point"])
+        return {"qm_xyz": np.asarray(top["qm_xyz"], dtype=float), "energy_kj_mol": float(top["energy_kj_mol"]),
+                "how": "relaxed transfer scan", "transfer_atoms": [a, b, c],
+                "interior_maximum": bool(scan["interior_maximum"]), "xi_ang": round(float(top["xi_ang"]), 4),
+                "scan_xi_ang": [round(float(r["xi_ang"]), 4) for r in scan["rows"]],
+                "scan_energies_rel_kj_mol": [round(float(r["energy_rel_kj_mol"]), 3) for r in scan["rows"]]}
+    restraints = [(int(i), int(j), float(factor) * covalent_length(model.z[int(i)], model.z[int(j)]),
+                   float(k_kj_mol_ang2))
+                  for pairs, factor in ((form_bonds, form_factor), (break_bonds, break_factor))
+                  for i, j in pairs]
+    held = _optimize(model, reactant_xyz, restraints, fmax_kj_mol_ang=fmax_kj_mol_ang, steps=steps,
+                     tag="transit_guess")
+    return dict(held, how="restrained bond lengths", interior_maximum=None)
+
+
+def stqn_transit(model, reactant_xyz, product_xyz, ts_guess_xyz=None, scan_points=11, options=None,
+                 force_numpy=False):
+    """QST2/QST3 (``leonardo.stqn``) with the QM region moving in the fixed MM environment.
+
+    One embedded QM/MM evaluation answers each point: energies only while the maximum along the transit path
+    is located, energies and gradients during the quasi-Newton stage.  Returns the geometry it reaches and the
+    path tangent, which the dimer stage takes as its mode guess exactly as it takes the NEB's.
+    """
+    from . import stqn
+    from .qmmm_mopac_runtime import _symbol_from_atomic_number
+
+    symbols = [_symbol_from_atomic_number(model.z[i]) for i in model.qm]
+    calls = {"energy": 0, "gradient": 0}
+    # every geometry the engine is asked about, kept in call order: the k-th energy is the k-th entry of the
+    # scan's own samples and the k-th gradient the k-th quasi-Newton iterate, which is what lets the path be
+    # written out with the numbers that belong to it
+    seen = {"energy": [], "gradient": []}
+
+    def efg(xyz_bohr, need_gradient):
+        xyz_ang = np.asarray(xyz_bohr, dtype=float).reshape((-1, 3)) / BOHR_PER_ANGSTROM
+        _e, forces_kj_mol_nm, terms = model.evaluate(xyz_ang, tag="stqn")
+        calls["gradient" if need_gradient else "energy"] += 1
+        seen["gradient" if need_gradient else "energy"].append(xyz_ang.copy())
+        energy = float(terms["energy_kj_mol"]) * HARTREE_PER_KJ_MOL
+        if not need_gradient:
+            return energy, None
+        # the model returns forces in kJ/mol/nm; stqn works in hartree and bohr, and wants the gradient
+        gradient = (-np.asarray(forces_kj_mol_nm, dtype=float).reshape((-1, 3)) * 0.1
+                    * HARTREE_PER_KJ_MOL / BOHR_PER_ANGSTROM)
+        return energy, gradient
+
+    def to_bohr(xyz):
+        return np.asarray(xyz, dtype=float).reshape((-1, 3)) * BOHR_PER_ANGSTROM
+
+    out = stqn.stqn_molecular(efg, symbols, to_bohr(reactant_xyz), to_bohr(product_xyz),
+                              None if ts_guess_xyz is None else to_bohr(ts_guess_xyz),
+                              dict({"scan_points": int(scan_points)}, **dict(options or {})),
+                              force_numpy=bool(force_numpy))
+    samples = [(float(f), float(e) / HARTREE_PER_KJ_MOL) for f, e in out["path_samples"]]
+    paths = {}
+    if len(samples) == len(seen["energy"]):          # checked, not assumed: a wrong pairing would look fine
+        order = sorted(range(len(samples)), key=lambda k: samples[k][0])
+        paths["transit_xyz"] = _write_frames(
+            model, os.path.join(model.workdir, "transit_path.xyz"),
+            [seen["energy"][k] for k in order],
+            [f"transit f={samples[k][0]:.4f} E={samples[k][1]:.3f} kJ/mol" for k in order])
+    if seen["gradient"]:
+        paths["quasi_newton_xyz"] = _write_frames(
+            model, os.path.join(model.workdir, "transit_quasi_newton.xyz"), seen["gradient"],
+            [f"quasi-Newton iteration {k}" for k in range(len(seen["gradient"]))])
+    return {"files": paths, "qm_xyz": np.asarray(out["xyz"], dtype=float).reshape((-1, 3)) / BOHR_PER_ANGSTROM,
+            "tangent": np.asarray(out["tangent"], dtype=float).reshape((-1, 3)),
+            "mode": str(out["mode"]), "engine": str(out["engine"]),
+            "converged": bool(out["converged"]), "iterations": int(out["iterations"]),
+            "internal_coordinates": int(len(out["coords"])),
+            "path_max_f": float(out["path_max_f"]),
+            "path_samples": samples,
+            "max_gradient_hartree_bohr": float(np.abs(np.asarray(out["gradient"])).max()),
+            "unrealizable_residual": float(out.get("unrealizable_residual", 0.0)),
+            "energy_calls": int(calls["energy"]), "gradient_calls": int(calls["gradient"]),
+            # one row per quasi-Newton iteration, in kJ/mol, so the stage can be read without re-running it
+            "history": [{"iter": int(h["iter"]),
+                         "energy_rel_kj_mol": round((float(h["energy"]) - float(out["history"][0]["energy"]))
+                                                    / HARTREE_PER_KJ_MOL, 3),
+                         "max_grad": float(h["max_grad"]), "step": float(h["step"]),
+                         "trust": float(h["trust"])} for h in out.get("history", [])]}
+
+
 def neb_path(model, reactant_xyz, product_xyz, n_images=9, fmax_kj_mol_ang=5.0, steps=300, spring_ev_ang2=0.1):
     """Climbing-image NEB between two QM-region minima inside the fixed enzyme (IDPP interpolation)."""
     from ase.mep import NEB
@@ -245,14 +392,24 @@ def irc(model, ts_xyz, mode, step_amu_ang=0.05, max_steps=200, fmax_kj_mol_ang=2
 
 
 def reaction_path(model, form_bonds, break_bonds, n_images=9, fmax_kj_mol_ang=2.0, neb_fmax_kj_mol_ang=5.0,
-                  neb_steps=300, irc_step_amu_ang=0.05, irc_max_steps=200, threshold_cm=80.0):
-    """Full workflow (module docstring). ``form_bonds``/``break_bonds``: [(i, j), ...] global atom indices."""
+                  neb_steps=300, irc_step_amu_ang=0.05, irc_max_steps=200, threshold_cm=80.0,
+                  path_method="neb", scan_points=11, force_numpy=False):
+    """Full workflow (module docstring). ``form_bonds``/``break_bonds``: [(i, j), ...] global atom indices.
+
+    ``path_method`` picks how the two minima are joined: ``"neb"`` (default), ``"qst2"`` or ``"qst3"``.
+    Everything after the path --- the dimer refinement, the frequency check and the IRC --- is the same."""
     form_bonds = [(int(i), int(j)) for i, j in form_bonds]
     break_bonds = [(int(i), int(j)) for i, j in break_bonds]
     for i, j in form_bonds + break_bonds:
         if i not in model.qm or j not in model.qm:
             raise ValueError("every forming/breaking bond must have both atoms in the QM region")
     out = {"ok": False, "form_bonds": form_bonds, "break_bonds": break_bonds}
+    # checked here rather than at the dispatch below: a misspelt method used to cost the reactant and the
+    # product optimizations --- minutes of MOPAC on an enzyme --- before anyone was told the name was wrong
+    method = str(path_method or "neb").strip().lower()
+    if method not in ("neb", "qst2", "qst3"):
+        out["error"] = f"unknown path method {method!r}: use neb, qst2 or qst3"
+        return out
     react = _optimize(model, model.xyz_ref[model.qm], (), fmax_kj_mol_ang=fmax_kj_mol_ang, tag="reactant")
     out["reactant"] = {"energy_kj_mol": react["energy_kj_mol"], "converged": react["converged"],
                        "max_force_kj_mol_ang": react["max_force_kj_mol_ang"],
@@ -272,18 +429,47 @@ def reaction_path(model, form_bonds, break_bonds, n_images=9, fmax_kj_mol_ang=2.
     if not prod["check"]["product_like"]:
         out["error"] = "no stable product with the requested bonds: it relaxed back or to another structure"
         return out
-    neb = neb_path(model, react["qm_xyz"], prod["qm_xyz"], n_images=n_images, fmax_kj_mol_ang=neb_fmax_kj_mol_ang,
-                   steps=neb_steps)
     e_r = float(react["energy_kj_mol"])
-    out["path"] = {"energies_rel_kj_mol": [round(e - e_r, 3) for e in neb["energies_kj_mol"]],
-                   "converged": neb["converged"], "steps": neb["steps"], "climbing_image": neb["climbing_image"],
-                   "bond_distances": [bond_states(model, x, form_bonds, break_bonds)["bonds"] for x in neb["frames"]]}
-    k = neb["climbing_image"]
-    if not 0 < k < len(neb["frames"]) - 1:
-        out["error"] = "the path has no interior maximum: no barrier between reactant and product"
-        return out
-    tangent = path_tangent_mode(neb["frames"], k)
-    ts = model.refine_ts_dimer(neb["frames"][k], mode_guess=tangent, fmax_kj_mol_ang=fmax_kj_mol_ang)
+    if method == "neb":
+        neb = neb_path(model, react["qm_xyz"], prod["qm_xyz"], n_images=n_images,
+                       fmax_kj_mol_ang=neb_fmax_kj_mol_ang, steps=neb_steps)
+        out["path"] = {"method": "neb",
+                       "energies_rel_kj_mol": [round(e - e_r, 3) for e in neb["energies_kj_mol"]],
+                       "converged": neb["converged"], "steps": neb["steps"],
+                       "climbing_image": neb["climbing_image"],
+                       "bond_distances": [bond_states(model, x, form_bonds, break_bonds)["bonds"]
+                                          for x in neb["frames"]]}
+        k = neb["climbing_image"]
+        if not 0 < k < len(neb["frames"]) - 1:
+            out["error"] = "the path has no interior maximum: no barrier between reactant and product"
+            return out
+        ts_start, tangent = neb["frames"][k], path_tangent_mode(neb["frames"], k)
+    else:
+        guess = None
+        if method == "qst3":
+            built = transit_guess(model, react["qm_xyz"], prod["qm_xyz"], form_bonds, break_bonds,
+                                  fmax_kj_mol_ang=fmax_kj_mol_ang)
+            guess = built["qm_xyz"]
+            out["transit_guess"] = dict(
+                {k: v for k, v in built.items() if k not in ("qm_xyz", "energy_kj_mol")},
+                energy_rel_kj_mol=round(built["energy_kj_mol"] - e_r, 3),
+                bonds=bond_states(model, guess, form_bonds, break_bonds)["bonds"])
+        st = stqn_transit(model, react["qm_xyz"], prod["qm_xyz"], guess, scan_points=scan_points,
+                          force_numpy=force_numpy)
+        out["path"] = {"method": st["mode"], "engine": st["engine"],
+                       "internal_coordinates": st["internal_coordinates"],
+                       "path_max_f": round(st["path_max_f"], 4),
+                       "path_f": [round(f, 4) for f, _e in st["path_samples"]],
+                       "energies_rel_kj_mol": [round(e - e_r, 3) for _f, e in st["path_samples"]],
+                       "converged": st["converged"], "steps": st["iterations"],
+                       "energy_calls": st["energy_calls"], "gradient_calls": st["gradient_calls"],
+                       "unrealizable_residual": round(st["unrealizable_residual"], 4),
+                       "max_gradient_hartree_bohr": st["max_gradient_hartree_bohr"],
+                       "bond_distances": [bond_states(model, st["qm_xyz"], form_bonds, break_bonds)["bonds"]],
+                       "history": st["history"]}
+        out["path"].update(st["files"])
+        ts_start, tangent = st["qm_xyz"], st["tangent"]
+    ts = model.refine_ts_dimer(ts_start, mode_guess=tangent, fmax_kj_mol_ang=fmax_kj_mol_ang)
     freq = model.vibrations(ts["qm_xyz"], threshold_cm=threshold_cm) if ts["converged"] else None
     out["ts"] = {"energy_kj_mol": ts["energy_kj_mol"], "converged": ts["converged"],
                  "stopped_reason": ts["stopped_reason"],
@@ -339,4 +525,5 @@ def reaction_path(model, form_bonds, break_bonds, n_images=9, fmax_kj_mol_ang=2.
     return out
 
 
-__all__ = ["reaction_path", "build_product", "neb_path", "irc", "bond_states", "covalent_length"]
+__all__ = ["reaction_path", "build_product", "neb_path", "stqn_transit", "transit_guess", "irc",
+           "bond_states", "covalent_length"]

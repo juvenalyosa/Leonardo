@@ -20,8 +20,9 @@ mkdir -p "$PKG_DIR"
 if [ -d "$ROOT_DIR/src/leonardo" ]; then
   mkdir -p "$PKG_DIR/leonardo"
   cp -R "$ROOT_DIR/src/leonardo/"* "$PKG_DIR/leonardo/"
-  # the C++ extension is built on each computer (python -m leonardo.cryptic_build), never shipped
+  # the C++ extensions are built on each computer (python -m leonardo.{cryptic,stqn}_build), never shipped
   rm -f "$PKG_DIR/leonardo/"_cryptic*.so "$PKG_DIR/leonardo/"_cryptic*.pyd
+  rm -f "$PKG_DIR/leonardo/"_stqn*.so "$PKG_DIR/leonardo/"_stqn*.pyd
 fi
 
 # Benchmark command helpers imported by the installed ABFE probe module.
