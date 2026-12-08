@@ -474,10 +474,14 @@ else
   step "7/7 Skipping shortcuts (--no-shortcuts)"
 fi
 
-# ------------------------------------------------------------------ C++ extension (optional)
+# ------------------------------------------------------------------ C++ extensions (optional)
 step "Building the cryptic-pocket C++ extension"
 PYTHONPATH="$APP_LINK/src" "$CONDA" run -n "$ENV_NAME" python -m leonardo.cryptic_build \
   || warn "the C++ extension was not built; cryptic-pocket analysis will use its numpy version (same results, slower)."
+
+step "Building the STQN transition-state C++ extension"
+PYTHONPATH="$APP_LINK/src" "$CONDA" run -n "$ENV_NAME" python -m leonardo.stqn_build \
+  || warn "the STQN extension was not built; QST2/QST3 will use its numpy version (same results; an STQN run spends almost all its time in the quantum-chemistry engine, so the difference is small)."
 
 # ------------------------------------------------------------------ cryptic-pocket hybrid model (optional)
 # fair-esm comes with the environment (environments/environment.yml); an environment kept with --skip-env may

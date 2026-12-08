@@ -50,8 +50,10 @@ def _reaction_path_result(ctx, object, res):
     out = jsonable({
         "operation": "reaction_path", "object": object, "ok": bool(res.get("ok")),
         "reactant": res.get("reactant"), "product": res.get("product"),
-        "path": {k: (res.get("path") or {}).get(k) for k in ("energies_rel_kj_mol", "converged", "steps",
-                                                              "climbing_image")},
+        # everything the path reported except the per-frame bond table: which method ran, what it cost and
+        # where its maximum fell are the numbers a reader needs, and they differ between NEB and QST2/QST3
+        "path": {k: v for k, v in dict(res.get("path") or {}).items() if k != "bond_distances"},
+        "transit_guess": {k: v for k, v in dict(res.get("transit_guess") or {}).items() if k != "bonds"},
         "ts": res.get("ts"),
         "irc": {k: (res.get("irc") or {}).get(k) for k in ("connects_reactant_and_product", "reactant_end",
                                                             "product_end", "n_points")},
@@ -193,8 +195,12 @@ def register(reg):
               "from the current geometry). Direct MOPAC reaction workflows on the QM atoms only (also for small "
               "molecules in the gas phase; region_mode=pymol_selection, qm_selection='all' by default): "
               "mopac_ts_frequency (TS refinement + frequency check), mopac_irc (TS + intrinsic reaction "
-              "coordinate), mopac_qst2 (TS between reactant=object and product_object), mopac_qst3 (plus "
-              "ts_guess_object), mopac_reaction_path (reactant + product -> TS -> IRC). Products and guesses need "
+              "coordinate), mopac_qst2 (QST2: the TS between reactant=object and product_object), mopac_qst3 "
+              "(QST3: plus ts_guess_object as the third structure of the path), mopac_reaction_path (reactant "
+              "+ product -> TS -> IRC). QST2/QST3 build a synchronous-transit path in redundant internal "
+              "coordinates, find the energy maximum along it and walk from there to the saddle point, with "
+              "MOPAC supplying every energy and gradient; MOPAC's own TS then refines it and FORCE validates "
+              "it. Products and guesses need "
               "the same atoms in the same order. QM/MM dynamics: md_periodic (classical MD with QM/MM probes every "
               "md_interval_steps), md_coupled (QM forces applied during MD; slow); redock_rescore (QM/MM "
               "re-scoring of the docking poses). Single points take seconds to minutes; scans, TS searches and "
@@ -226,12 +232,32 @@ def register(reg):
                                   "description": "reaction_path: bonds the reaction breaks, e.g. "
                                                  "[['resn DCE and name C1', 'resn DCE and name CL1']]"},
                   "path_images": {"type": "integer", "minimum": 5, "maximum": 21,
-                                  "description": "reaction_path: interior images of the path (default 9)"},
+                                  "description": "reaction_path: interior images of the path (default 9); "
+                                                 "only the NEB method uses them"},
+                  "path_method": {"type": "string", "enum": ["neb", "qst2", "qst3"],
+                                  "description": "reaction_path: how the two minima are joined. 'neb' (default) "
+                                                 "relaxes a climbing-image band onto the path; 'qst2'/'qst3' run "
+                                                 "the synchronous transit in internal coordinates, 'qst3' with a "
+                                                 "third structure built by holding the reacting bonds part-made "
+                                                 "and part-broken. The transition state is then refined with the "
+                                                 "dimer method and checked by frequencies either way."},
+                  "path_force_numpy": {"type": "boolean",
+                                       "description": "reaction_path with qst2/qst3: run the numpy reference "
+                                                      "instead of the C++ core. The two are meant to agree; "
+                                                      "this is how that is measured on a given reaction "
+                                                      "rather than assumed."},
                   "scan_start_A": {"type": "number"}, "scan_end_A": {"type": "number"},
                   "scan_points": {"type": "integer", "minimum": 3, "maximum": 60},
                   "timeout_s": {"type": "integer", "minimum": 30, "description": "per MOPAC call"},
                   "product_object": {"type": "string", "description": "mopac_qst2/qst3/reaction_path"},
-                  "ts_guess_object": {"type": "string", "description": "mopac_qst3 (required), ts_frequency, irc"},
+                  "ts_guess_object": {"type": "string",
+                                      "description": "mopac_qst3 (required: the third structure, which is "
+                                                     "what makes the transit path quadratic), ts_frequency, irc"},
+                  "qst_method": {"type": "string", "enum": ["stqn", "saddle"],
+                                 "description": "mopac_qst2/qst3: 'stqn' (default) is QST2/QST3 proper; "
+                                                "'saddle' runs MOPAC's own SADDLE instead, which is a "
+                                                "different two-endpoint method, about 5x faster on small "
+                                                "reactions and not QST2"},
                   "irc_direction": {"type": "string", "enum": ["both", "forward", "reverse"]},
                   "irc_max_points": {"type": "integer", "minimum": 5, "maximum": 200},
                   "md_production_steps": {"type": "integer", "minimum": 100},
@@ -244,8 +270,10 @@ def register(reg):
     def run_qmmm(ctx, object, operation, region_mode="auto_ligand_pocket", qm_selection="", qm_resnames="",
                  qm_cutoff_A=None, max_qm_atoms=None, qm_charge=0, qm_multiplicity=1, solvent="implicit",
                  scan_atom_a="", scan_atom_b="", scan_atom_c="", form_bonds=None, break_bonds=None, path_images=9,
+                 path_method="neb", path_force_numpy=False,
                  scan_start_A=1.2, scan_end_A=2.8, scan_points=9, timeout_s=None,
                  product_object="", ts_guess_object="", irc_direction="both", irc_max_points=25,
+                 qst_method="stqn",
                  md_production_steps=None, md_interval_steps=None, rescore_max_poses=None):
         from pymol import cmd
 
@@ -260,13 +288,16 @@ def register(reg):
             if operation in ("mopac_qst2", "mopac_qst3", "mopac_reaction_path") and not product_object:
                 raise ToolError(f"{operation} needs product_object (same atoms, same order as {object})")
             if operation == "mopac_qst3" and not ts_guess_object:
-                raise ToolError("mopac_qst3 needs ts_guess_object")
+                raise ToolError("mopac_qst3 needs ts_guess_object: the third structure is what makes the "
+                                "transit path quadratic (mopac_qst2 takes just the two endpoints)")
             if region_mode in ("auto_ligand_pocket", "auto_ligand"):
                 region_mode, qm_selection = "pymol_selection", (qm_selection or "all")
             params = dict(dlg._qmmm_operation_defaults(operation))
             params.update({"product_object": product_object, "ts_guess_object": ts_guess_object})
             if "irc_direction" in params:
                 params.update({"irc_direction": irc_direction, "irc_max_points": int(irc_max_points)})
+            if operation in ("mopac_qst2", "mopac_qst3", "mopac_reaction_path"):
+                params["qst_method"] = str(qst_method or "stqn")
             dlg._qmmm_set_operation_params(operation, params)
         set_combo(dlg, "cmb_qmmm_object", object)
         set_combo(dlg, "cmb_qmmm_operation", operation)
@@ -305,7 +336,8 @@ def register(reg):
                         raise ToolError(f"bond atoms must each select exactly one atom of {object}: {sel!r}")
             dlg._qmmm_set_operation_params("reaction_path", {
                 "form_bonds": [list(p) for p in form_bonds or []], "break_bonds": [list(p) for p in break_bonds or []],
-                "n_images": int(path_images)})
+                "n_images": int(path_images), "path_method": str(path_method or "neb"),
+                "path_force_numpy": bool(path_force_numpy)})
         if operation in ("md_periodic", "md_coupled", "redock_rescore"):
             params = dict(dlg._qmmm_operation_defaults(operation))
             if md_production_steps:
